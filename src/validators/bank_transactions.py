@@ -45,7 +45,7 @@ def validate_bank_transactions(
         tx_id = tx.get("BankTransactionID", "")
         tx_ref = tx.get("Reference") or tx_id[:8]
 
-        # 1. Missing attachment.
+        # Missing attachment.
         if not tx.get("HasAttachments", False) and not is_skipped(tx_id, "MISSING_ATTACHMENT"):
             issues.append(Issue(
                 code="MISSING_ATTACHMENT",
@@ -54,7 +54,7 @@ def validate_bank_transactions(
                 field="HasAttachments",
             ))
 
-        # 2. Line item account code validation.
+        # Line item account code validation.
         for line in tx.get("LineItems", []):
             code = line.get("AccountCode", "")
             if code and code not in ref.accounts:
@@ -78,7 +78,7 @@ def validate_bank_transactions(
                         field="TaxType",
                     ))
 
-        # 3. Tracking categories.
+        # Tracking categories.
         required_cats = {c.lower() for c in rules.get("required_tracking_categories", [])}
         if required_cats:
             assigned_cats = set()
@@ -94,7 +94,7 @@ def validate_bank_transactions(
                     field="Tracking",
                 ))
 
-        # 4. Duplicate detection.
+        # Duplicate detection.
         dup_window = rules.get("duplicate_window_days", 7)
         dup_ignore = rules.get("duplicate_ignore_below", 5.0)
         total = float(tx.get("Total", 0))

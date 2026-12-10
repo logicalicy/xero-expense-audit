@@ -46,6 +46,10 @@
   "new_contact_defaults": {
     "purchases_account_name": "General Expenses"
   },
+  "fx": {
+    "include_evidence": true,
+    "force_no_tax": false
+  },
   "director_loan": {
     "account_code": "835",
     "account_name": "Directors Loan Account"

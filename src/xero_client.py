@@ -88,6 +88,6 @@ def paginate(endpoint: str, key: str, params: dict | None = None) -> Generator[A
         if not items:
             break
         yield from items
-        if len(items) < 100:  # Xero default page size.
+        if len(items) < 100:  # Xero default page size
             break
         page += 1

@@ -1,6 +1,6 @@
 """
 Approval queue — stores flagged records for human review.
-Backed by a local (git-ignored) JSON file (simple, no DB needed).
+Backed by a local JSON file (simple, no DB needed).
 """
 
 from __future__ import annotations
@@ -45,7 +45,6 @@ def enqueue(result: ValidationResult, ai_suggestions: dict | None = None) -> Non
         ],
         "ai_suggestions": ai_suggestions or {},
     }
-    # Avoid duplicates.
     if not any(i["id"] == result.record_id for i in items):
         items.append(entry)
     _save(items)

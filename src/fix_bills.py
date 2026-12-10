@@ -5,16 +5,12 @@ Loads config/xero.config.json and applies strategies in order until one succeeds
 
 from __future__ import annotations
 
-import base64
 import json
 import logging
-import os
 from pathlib import Path
 from typing import Any
 
-import anthropic
-import yaml
-
+from .ai_handler import complete_prompt
 from .xero_client import get, get_bytes, post, put_bytes
 from .reference_data_loader import ReferenceData
 from .validators.base import Issue
@@ -22,7 +18,6 @@ from .validators.base import Issue
 logger = logging.getLogger(__name__)
 
 _config: dict | None = None
-_ai_cfg: dict | None = None
 
 
 def _extract_json(text: str) -> str:
@@ -88,28 +83,6 @@ def _pick_invoice_attachment(attachments: list[dict]) -> dict | None:
     return max(candidates, key=_score)
 
 
-def _load_ai_config() -> dict:
-    global _ai_cfg
-    if _ai_cfg is None:
-        ai_cfg_path = Path(__file__).parent.parent / "config" / "ai.yaml"
-        with open(ai_cfg_path) as f:
-            _ai_cfg = yaml.safe_load(f)
-    return _ai_cfg
-
-
-def _text_model() -> str:
-    return _load_ai_config().get("text_model", "claude-haiku-4-5")
-
-
-def get_text_model() -> str:
-    """Public alias for use outside this module."""
-    return _text_model()
-
-
-def _vision_model() -> str:
-    return _load_ai_config().get("vision_model", "claude-haiku-4-5")
-
-
 def _load_config() -> dict:
     global _config
     if _config is None:
@@ -119,9 +92,7 @@ def _load_config() -> dict:
     return _config
 
 
-# ---------------------------------------------------------------------------.
 # Strategy implementations — each returns a patch dict or {} on failure.
-# ---------------------------------------------------------------------------.
 
 def copy_bill_date(bill: dict, ref: ReferenceData) -> dict:
     date = bill.get("Date")
@@ -196,22 +167,12 @@ def infer_from_attachment(bill: dict, ref: ReferenceData) -> dict:
             "with a short description of what was purchased (e.g. [\"Monthly software subscription\"]). "
             "Never return an empty array or null. Return ONLY valid JSON."
         )
-        client = anthropic.Anthropic(api_key=os.environ.get("ANTHROPIC_API_KEY"))
-
         if content_type.startswith("image/"):
-            b64 = base64.standard_b64encode(content_bytes).decode("ascii")
-            media_type = content_type.split(";")[0].strip()
-            msg = client.messages.create(
-                model=_vision_model(),
+            response_text = complete_prompt(
+                instructions=system_prompt,
+                prompt="Extract line item descriptions as a JSON array of strings.",
                 max_tokens=256,
-                system=system_prompt,
-                messages=[{
-                    "role": "user",
-                    "content": [
-                        {"type": "image", "source": {"type": "base64", "media_type": media_type, "data": b64}},
-                        {"type": "text", "text": "Extract line item descriptions as a JSON array of strings."},
-                    ],
-                }],
+                image=(content_bytes, content_type),
             )
         elif content_type == "application/pdf" or filename.lower().endswith(".pdf"):
             try:
@@ -224,26 +185,26 @@ def infer_from_attachment(bill: dict, ref: ReferenceData) -> dict:
             if not text.strip():
                 logger.info("infer_from_attachment: PDF text extraction empty for %s", filename)
                 return {}
-            msg = client.messages.create(
-                model=_text_model(),
+            response_text = complete_prompt(
+                instructions=system_prompt,
+                prompt=f"Invoice text:\n{text[:3000]}",
                 max_tokens=256,
-                system=system_prompt,
-                messages=[{"role": "user", "content": f"Invoice text:\n{text[:3000]}"}],
             )
         else:
             logger.info("infer_from_attachment: unsupported type %s for %s", content_type, filename)
             return {}
-        raw = _extract_json(msg.content[0].text)
+        raw = _extract_json(response_text)
         if not raw or raw.lower() == "null":
             logger.info("infer_from_attachment: model returned empty/null for bill %s", bill_id[:8])
             return {}
-        descriptions: list[str] = json.loads(raw)
+        try:
+            descriptions: list[str] = json.loads(raw)
+        except json.JSONDecodeError:
+            logger.warning("infer_from_attachment: non-JSON response for bill %s: %r", bill_id[:8], raw[:200])
+            return {}
 
         patched_lines = []
         desc_idx = 0
-        # The model returns descriptions "one per line item" in the order it.
-        # observes them on the document. We only overwrite when the Xero line.
-        # already has a blank description.
         for line in bill.get("LineItems", []):
             line_copy = dict(line)
             if not line_copy.get("Description", "").strip() and desc_idx < len(descriptions):
@@ -296,20 +257,13 @@ def infer_supplier_from_attachment(bill: dict, ref: ReferenceData) -> dict:
         logger.info("infer_supplier_from_attachment: selected '%s' on bill %s", filename, bill_id[:8])
         content_bytes, content_type = get_bytes(f"Invoices/{bill_id}/Attachments/{filename}")
 
-        client = anthropic.Anthropic(api_key=os.environ.get("ANTHROPIC_API_KEY"))
-
         if content_type.startswith("image/"):
             logger.info("infer_supplier_from_attachment: running vision on %s (%s)", filename, content_type)
-            b64 = base64.standard_b64encode(content_bytes).decode("ascii")
-            media_type = content_type.split(";")[0].strip()
-            msg = client.messages.create(
-                model=_vision_model(),
+            response_text = complete_prompt(
+                instructions='Extract the merchant/supplier company name from this receipt. Return JSON: {"name": "Company Name", "confidence": 0.9}',
+                prompt="What is the supplier/merchant name on this receipt?",
                 max_tokens=64,
-                system='Extract the merchant/supplier company name from this receipt. Return JSON: {"name": "Company Name", "confidence": 0.9}',
-                messages=[{"role": "user", "content": [
-                    {"type": "image", "source": {"type": "base64", "media_type": media_type, "data": b64}},
-                    {"type": "text", "text": "What is the supplier/merchant name on this receipt?"},
-                ]}],
+                image=(content_bytes, content_type),
             )
         elif content_type == "application/pdf" or filename.lower().endswith(".pdf"):
             # PDF: extract text and ask LLM for supplier name.
@@ -325,12 +279,10 @@ def infer_supplier_from_attachment(bill: dict, ref: ReferenceData) -> dict:
             if not text.strip():
                 logger.info("infer_supplier_from_attachment: PDF text extraction returned empty content")
                 return {}
-            logger.info("infer_supplier_from_attachment: PDF text preview: %r", text[:300])
-            msg = client.messages.create(
-                model=_text_model(),
+            response_text = complete_prompt(
+                instructions='Extract the merchant/supplier company name from this document. Return JSON: {"name": "Company Name", "confidence": 0.9}',
+                prompt=f"Document text:\n{text[:3000]}",
                 max_tokens=64,
-                system='Extract the merchant/supplier company name from this document. Return JSON: {"name": "Company Name", "confidence": 0.9}',
-                messages=[{"role": "user", "content": f"Document text:\n{text[:3000]}"}],
             )
         else:
             logger.info(
@@ -339,7 +291,7 @@ def infer_supplier_from_attachment(bill: dict, ref: ReferenceData) -> dict:
             )
             return {}
 
-        raw = _extract_json(msg.content[0].text)
+        raw = _extract_json(response_text)
         if not raw:
             logger.warning("infer_supplier_from_attachment: model returned empty response for bill %s", bill_id[:8])
             return {}
@@ -385,22 +337,16 @@ def infer_supplier_from_attachment(bill: dict, ref: ReferenceData) -> dict:
 
 def correct_currency_from_attachment(bill: dict, ref: ReferenceData) -> dict:
     """
-    Detect foreign currency in the bill attachment, convert amounts to GBP using the
-    ECB reference rate (via frankfurter.app), and record the rate as a Xero history note.
-
-    Steps:
-      1. Extract currency + amount from attachment (vision / PDF)
-      2. If non-GBP: fetch ECB rate from frankfurter.app + ECB CSV from SDMX API
-      3. Convert each line item UnitAmount to GBP
-      4. Upload ECB CSV to Xero as audit evidence
-      5. Post a Xero history note with rate, date, and link to ECB data browser
-      6. Return patch with converted line item amounts + _fx_note for display
+    Detect the receipt currency and convert line amounts to the base currency
+    using an ECB reference rate. Return a bill patch and any evidence to store
+    after a successful update.
     """
     from .currency import extract_currency_and_amount, get_ecb_rate_and_csv, _parse_xero_date, BASE_CURRENCY
-    from .xero_client import get_bytes as xero_get_bytes, put_bytes
+    from .xero_client import get_bytes as xero_get_bytes
 
     bill_id = bill.get("InvoiceID", "")
     try:
+        tax_override = {"LineAmountTypes": "NoTax"} if _load_config().get("fx", {}).get("force_no_tax", False) else {}
         att_data = get(f"Invoices/{bill_id}/Attachments")
         attachments = att_data.get("Attachments", [])
         if not attachments:
@@ -417,11 +363,7 @@ def correct_currency_from_attachment(bill: dict, ref: ReferenceData) -> dict:
         logger.info("correct_currency_from_attachment: checking '%s' on bill %s", filename, bill_id[:8])
         content_bytes, content_type = xero_get_bytes(f"Invoices/{bill_id}/Attachments/{filename}")
 
-        extracted = extract_currency_and_amount(
-            content_bytes, content_type, filename,
-            text_model=_text_model(),
-            vision_model=_vision_model(),
-        )
+        extracted = extract_currency_and_amount(content_bytes, content_type, filename)
         if not extracted:
             logger.info("correct_currency_from_attachment: could not extract currency from %s", filename)
             return {}
@@ -431,7 +373,7 @@ def correct_currency_from_attachment(bill: dict, ref: ReferenceData) -> dict:
         logger.info("correct_currency_from_attachment: detected %s %.2f on bill %s", currency, invoice_amount, bill_id[:8])
 
         if currency == BASE_CURRENCY:
-            # Currency is already GBP — check if the bill amount is 0 or any line.
+            # The receipt uses the base currency. Check if the bill amount is 0 or any line
             # item has a null UnitAmount. If so, fill in from the attachment.
             bill_total = float(bill.get("Total") or 0)
             line_items = bill.get("LineItems", [])
@@ -440,8 +382,8 @@ def correct_currency_from_attachment(bill: dict, ref: ReferenceData) -> dict:
             )
             if amount_missing and invoice_amount > 0:
                 logger.info(
-                    "correct_currency_from_attachment: bill is GBP but amount is missing/0 — "
-                    "setting UnitAmount from attachment (%.2f)", invoice_amount,
+                    "correct_currency_from_attachment: %s bill has a missing or zero amount. "
+                    "Setting UnitAmount from attachment (%.2f)", BASE_CURRENCY, invoice_amount,
                 )
                 n_lines = len(line_items) or 1
                 per_line = round(invoice_amount / n_lines, 2)
@@ -455,10 +397,10 @@ def correct_currency_from_attachment(bill: dict, ref: ReferenceData) -> dict:
                     patched_lines.append(line_copy)
                 return {
                     "LineItems": patched_lines,
-                    "_fx_note": f"GBP {invoice_amount:.2f} (from attachment — bill had no amount)",
+                    "_fx_note": f"{BASE_CURRENCY} {invoice_amount:.2f} (from attachment — bill had no amount)",
                 }
             logger.info("correct_currency_from_attachment: already %s, amount looks correct — no conversion needed", BASE_CURRENCY)
-            # Return a sentinel so the UI can distinguish "verified clean" from "couldn't fix".
+            # Return a sentinel so the UI can distinguish "verified clean" from "couldn't fix."
             return {"_fx_verified": True}
 
         # Parse bill date for historical rate lookup.
@@ -473,17 +415,16 @@ def correct_currency_from_attachment(bill: dict, ref: ReferenceData) -> dict:
         logger.info("correct_currency_from_attachment: ECB rate %s→%s = %.6f (%s)", currency, BASE_CURRENCY, rate, rate_date)
 
         # Check if bill amount already matches the converted amount (within 2%).
-        # This happens when the bill was previously fixed — the attachment still says.
-        # the foreign amount but the bill has already been converted to GBP.
-        expected_gbp = round(invoice_amount * rate, 2)
+        # This happens when the bill was previously fixed — the attachment still says
+        # the foreign amount but the bill has already been converted to the base currency.
+        converted_total = round(invoice_amount * rate, 2)
         bill_total = float(bill.get("Total") or 0)
-        if bill_total > 0 and abs(bill_total - expected_gbp) / expected_gbp < 0.02:
+        if bill_total > 0 and abs(bill_total - converted_total) / converted_total < 0.02:
             logger.info(
                 "correct_currency_from_attachment: bill total %.2f ≈ expected converted %.2f — already converted",
-                bill_total, expected_gbp,
+                bill_total, converted_total,
             )
-            # Amount is correct but tax type may still be wrong — foreign suppliers.
-            # must be NONE regardless. Fix silently without a full FX conversion.
+            # Retain the FX strategy's line-level tax adjustment on converted bills.
             wrong_tax_lines = [
                 line for line in bill.get("LineItems", [])
                 if line.get("TaxType") and line.get("TaxType") != "NONE"
@@ -500,7 +441,7 @@ def correct_currency_from_attachment(bill: dict, ref: ReferenceData) -> dict:
                     lc.pop("TaxAmount", None)
                     lc.pop("LineAmount", None)
                     patched.append(lc)
-                return {"LineItems": patched, "_fx_verified": True}
+                return {"LineItems": patched, **tax_override, "_fx_verified": True}
             return {"_fx_verified": True}
 
         # Convert line item amounts.
@@ -510,7 +451,6 @@ def correct_currency_from_attachment(bill: dict, ref: ReferenceData) -> dict:
             orig = float(line_copy.get("UnitAmount") or 0)
             if orig:
                 line_copy["UnitAmount"] = round(orig * rate, 2)
-            # Foreign currency = non-UK supplier = outside scope of UK VAT → always NONE.
             line_copy["TaxType"] = "NONE"
             # Drop calculated fields — let Xero recompute from the new UnitAmount.
             line_copy.pop("TaxAmount", None)
@@ -523,9 +463,9 @@ def correct_currency_from_attachment(bill: dict, ref: ReferenceData) -> dict:
             date_note += f" (invoice date {bill_date} fell on a non-business day)"
 
         # Build ECB SDMX API links with date range so they return actual rate data.
-        # For cross-rates (neither currency is EUR), we use two ECB series.
-        #   {currency}/EUR and GBP/EUR → cross-rate = GBP/EUR ÷ {currency}/EUR.
-        # Link to the API endpoint (data-api.ecb.europa.eu) not the portal UI which.
+        # For cross-rates (neither currency is EUR), we use two ECB series:
+        #   {currency}/EUR and GBP/EUR. The cross-rate = GBP/EUR / {currency}/EUR.
+        # Link to the API endpoint (data-api.ecb.europa.eu) not the portal UI which
         # hides values behind a login wall.
         def _ecb_api_link(series_currency: str) -> str:
             return (
@@ -535,7 +475,7 @@ def correct_currency_from_attachment(bill: dict, ref: ReferenceData) -> dict:
             )
 
         if currency == "EUR":
-            # EUR → GBP: only need GBP/EUR series.
+            # EUR to GBP: only need GBP/EUR series.
             history_note = (
                 f"FX: 1 {currency} = {rate:.6f} {BASE_CURRENCY} · ECB rate {date_note} · "
                 f"{_ecb_api_link(BASE_CURRENCY)}"
@@ -544,7 +484,7 @@ def correct_currency_from_attachment(bill: dict, ref: ReferenceData) -> dict:
             # Already GBP — should not reach here but guard anyway.
             history_note = f"FX: no conversion needed (already {BASE_CURRENCY})"
         else:
-            # Cross-rate via EUR: e.g. USD→GBP uses USD/EUR and GBP/EUR series.
+            # Cross-rate via EUR: e.g. USD to GBP uses USD/EUR and GBP/EUR series.
             history_note = (
                 f"FX: 1 {currency} = {rate:.6f} {BASE_CURRENCY} · "
                 f"ECB cross-rate {date_note} ({currency}/EUR ÷ {BASE_CURRENCY}/EUR) · "
@@ -552,15 +492,15 @@ def correct_currency_from_attachment(bill: dict, ref: ReferenceData) -> dict:
                 f"{BASE_CURRENCY}/EUR: {_ecb_api_link(BASE_CURRENCY)}"
             )
 
-        gbp_total = round(invoice_amount * rate, 2)
-        fx_note = f"{currency} {invoice_amount:.2f} → {BASE_CURRENCY} {gbp_total:.2f} @ {rate:.6f} (ECB ref rate {rate_date}"
+        fx_note = f"{currency} {invoice_amount:.2f} → {BASE_CURRENCY} {converted_total:.2f} @ {rate:.6f} (ECB ref rate {rate_date}"
         if bill_date and rate_date != bill_date:
             fx_note += f", nearest business day to invoice date {bill_date}"
         fx_note += ")"
 
-        # Stash side-effect data — executed by push_fix AFTER successful write.
+        # Stash side-effect data — executed by push_fix after successful write.
         return {
             "LineItems": patched_lines,
+            **tax_override,
             "_fx_note": fx_note,
             "_post_write_csv": (ecb_filename, ecb_csv),
             "_post_write_note": history_note,
@@ -574,7 +514,7 @@ def correct_currency_from_attachment(bill: dict, ref: ReferenceData) -> dict:
 def ai_infer_from_context(bill: dict, ref: ReferenceData) -> dict:
     """Suggest a short expense description from bill metadata.
 
-    Uses Anthropic to produce plain-text text (prompted as <= 10 words).
+    Asks the configured AI provider for up to 10 words in plain text.
     Only fills `LineItems[*].Description` fields that are currently blank.
     """
     try:
@@ -583,17 +523,12 @@ def ai_infer_from_context(bill: dict, ref: ReferenceData) -> dict:
         currency = bill.get("CurrencyCode", "")
         date = bill.get("Date", "")
 
-        client = anthropic.Anthropic(api_key=os.environ.get("ANTHROPIC_API_KEY"))
-        msg = client.messages.create(
-            model=_text_model(),
+        response_text = complete_prompt(
+            instructions="Suggest a short expense description (max 10 words). Return plain text only.",
+            prompt=f"Supplier: {supplier}, Total: {currency} {total}, Date: {date}",
             max_tokens=64,
-            system="Suggest a short expense description (max 10 words). Return plain text only.",
-            messages=[{
-                "role": "user",
-                "content": f"Supplier: {supplier}, Total: {currency} {total}, Date: {date}",
-            }],
         )
-        description = msg.content[0].text.strip()
+        description = response_text.strip()
         if not description:
             return {}
 
@@ -609,9 +544,7 @@ def ai_infer_from_context(bill: dict, ref: ReferenceData) -> dict:
         return {}
 
 
-# ---------------------------------------------------------------------------.
 # Strategy registry.
-# ---------------------------------------------------------------------------.
 
 _STRATEGIES: dict[str, Any] = {
     "copy_bill_date": copy_bill_date,
@@ -624,9 +557,7 @@ _STRATEGIES: dict[str, Any] = {
 }
 
 
-# ---------------------------------------------------------------------------.
 # Deep merge line items by index.
-# ---------------------------------------------------------------------------.
 
 def _deep_merge(base: dict, patch: dict) -> dict:
     """Merge patch into base. For LineItems, merge by index."""
@@ -649,9 +580,7 @@ def _deep_merge(base: dict, patch: dict) -> dict:
     return merged
 
 
-# ---------------------------------------------------------------------------.
 # Public API.
-# ---------------------------------------------------------------------------.
 
 def apply_fixes(bill: dict, issues: list[Issue], ref: ReferenceData, config: dict) -> dict:
     """Try strategy chains for each issue. Returns merged patch dict."""
@@ -671,22 +600,32 @@ def apply_fixes(bill: dict, issues: list[Issue], ref: ReferenceData, config: dic
             patch = fn(bill, ref)
             if patch:
                 merged_patch = _deep_merge(merged_patch, patch)
-                break  # stop on first success for this issue.
+                break  # stop on first success for this issue
 
     return merged_patch
 
 
-def push_fix(bill_id: str, patch: dict, bill: dict, _strip_keys: tuple = ("_inferred_supplier_name", "_fx_note", "_fx_verified", "_post_write_csv", "_post_write_note")) -> bool:
+def push_fix(
+    bill_id: str,
+    patch: dict,
+    bill: dict,
+    with_fx_evidence: bool | None = None,
+    _strip_keys: tuple = ("_inferred_supplier_name", "_fx_note", "_fx_verified", "_post_write_csv", "_post_write_note"),
+) -> bool:
     """POST patch to Xero. Returns True on success, False on error.
 
     Xero POST /Invoices/{InvoiceID} requires Type, Contact, and LineItems
     (with LineItemIDs preserved to avoid deletion). We build the full required
     payload from the original bill merged with the patch.
+
+    The ECB CSV attachment and Xero history note follow the configuration
+    unless the caller sets with_fx_evidence.
     """
     try:
-        # Extract post-write side effects before stripping.
-        post_write_csv: tuple | None = patch.get("_post_write_csv")
-        post_write_note: str | None = patch.get("_post_write_note")
+        if with_fx_evidence is None:
+            with_fx_evidence = _load_config().get("fx", {}).get("include_evidence", True)
+        post_write_csv: tuple | None = patch.get("_post_write_csv") if with_fx_evidence else None
+        post_write_note: str | None = patch.get("_post_write_note") if with_fx_evidence else None
 
         # Strip internal metadata keys before sending to Xero.
         patch = {k: v for k, v in patch.items() if k not in _strip_keys}

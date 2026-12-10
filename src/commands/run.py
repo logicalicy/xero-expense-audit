@@ -40,7 +40,6 @@ def register(cli: click.Group, load_audit_config) -> None:
         """Fetch expenses from Xero and run validation."""
         from ..reference_data_loader import load_reference_data
         from ..xero_client import paginate
-        from ..ai_handler import get_ai_suggestions
         from ..queue import enqueue
 
         console.rule("[bold blue]Xero Expense Audit")
@@ -75,26 +74,31 @@ def register(cli: click.Group, load_audit_config) -> None:
             return
 
         if not no_ai and all_results:
+            from ..ai_handler import get_ai_suggestions
+
             console.print(f"  Running AI triage on {len(all_results)} flagged records...")
             coa_list = list(ref.accounts.values())
             records_by_id = {b["InvoiceID"]: b for b in bills}
 
             for result in all_results:
                 record = records_by_id.get(result.record_id, {})
-                ai_out = get_ai_suggestions(result, record, coa_list)
-                result.ai_suggestions = ai_out
+                try:
+                    result.ai_suggestions = get_ai_suggestions(result, record, coa_list)
+                except RuntimeError as error:
+                    raise click.ClickException(str(error)) from None
             console.print("  ✓ AI triage complete")
 
         audit_cfg = load_audit_config()
         if auto_correct:
             from ..fix_bills import apply_fixes, push_fix
+            with_fx_evidence = audit_cfg.get("fx", {}).get("include_evidence", True)
             records_by_id_fix = {b["InvoiceID"]: b for b in bills}
             corrected = 0
             for result in all_results:
                 bill = records_by_id_fix.get(result.record_id, {})
                 patch = apply_fixes(bill, result.issues, ref, audit_cfg)
                 if patch:
-                    ok = push_fix(result.record_id, patch, bill)
+                    ok = push_fix(result.record_id, patch, bill, with_fx_evidence=with_fx_evidence)
                     if ok:
                         corrected += 1
                         console.print(f"  ✓ Auto-corrected {result.record_ref}: {', '.join(patch.keys())}")
@@ -162,4 +166,4 @@ def register(cli: click.Group, load_audit_config) -> None:
             m = meta_by_id.get(r.record_id, {})
             console.print(f"  [{idx}] {m.get('contact', r.record_ref)}: {m.get('url', '—')}")
 
-        console.print(f"\n[yellow]⚠ {len(all_results)} items queued for review.[/yellow] Run [bold]python audit.py review[/bold] to action them.")
+        console.print(f"\n[yellow]⚠ {len(all_results)} items queued for review.[/yellow] Run [bold]uv run audit.py review[/bold] to action them.")

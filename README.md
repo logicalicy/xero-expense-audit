@@ -6,7 +6,7 @@
 > use of this software. Always verify changes in Xero before approving. This is
 > not a substitute for professional accounting advice.
 
-A CLI tool that validates Xero bills and bank transactions, flags missing or incorrect fields, and queues suggested corrections for interactive review before anything touches your books. Most fixes are deterministic (copy dates, look up supplier defaults, convert FX via ECB rates). When structured data isn't enough, Claude Haiku reads receipt images, extracts line descriptions, and infers expense categories.
+A CLI tool that validates Xero bills and bank transactions, flags missing or incorrect fields, and queues suggested corrections for interactive review. Most fixes are deterministic. AI can read receipt images, extract line descriptions and infer expense categories.
 
 Project overview (blog): https://blog.mariohayashi.com/p/using-ai-to-make-xero-expense-auditing
 
@@ -14,7 +14,7 @@ Project overview (blog): https://blog.mariohayashi.com/p/using-ai-to-make-xero-e
 
 - Python 3.12+
 - A [Xero OAuth 2.0 app](https://developer.xero.com/app/manage/) (Web App type)
-- An [Anthropic API key](https://console.anthropic.com/) (uses Claude Haiku)
+- An OpenAI or Anthropic API key for AI assistance
 
 ## Setup
 
@@ -24,11 +24,17 @@ uv sync
 
 # Copy and fill in environment variables.
 cp .env.example .env
-# Edit .env with your Xero client ID/secret and Anthropic API key.
+# Edit .env with your Xero credentials and AI provider key.
 
 # Authenticate with Xero (opens browser).
 uv run audit.py setup-auth
 ```
+
+### AI provider
+
+Set `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` in `.env`. With both keys set, the
+audit uses Anthropic by default. Set `XERO_AUDIT_AI_PROVIDER=openai` to select
+OpenAI explicitly. Models for text and receipt images are set in `config/ai.yaml`.
 
 ## Commands
 
@@ -50,11 +56,12 @@ uv run audit.py setup-auth
 
 ## How AI is used
 
-Most validation and correction is deterministic — Claude Haiku is only pulled in when inference is needed:
+Most validation and correction is deterministic. The audit uses the configured
+provider when it needs to interpret a receipt or suggest a correction.
 
 1. **Validation** — configurable rules check for missing fields, invalid tax rates, duplicates, and amount anomalies (`config/rules.yaml`).
 2. **Strategy chains** — each issue type has an ordered chain of fix strategies (copy bill date, read supplier defaults, look up tax mappings, convert FX via ECB rates).
-3. **Claude Haiku** — when structured data isn't enough, Haiku reads receipt/invoice images via vision, extracts line descriptions from attachments, and infers expense categories from context.
+3. **AI assistance** — the provider receives relevant bill details, receipt images or locally extracted PDF text. Use `uv run audit.py run --no-ai` to skip AI triage.
 
 AI suggestions always go through the review queue unless you explicitly pass `--auto-correct`.
 
@@ -67,7 +74,19 @@ AI suggestions always go through the review queue unless you explicitly pass `--
 | `config/ai.yaml`          | Model selection and confidence thresholds                                      |
 | `.env`                    | API credentials and behaviour flags                                            |
 
+### Currency conversion
+
+Set `BASE_CURRENCY` in `.env` to match your Xero organisation. In
+`config/xero.config.json`, `fx.include_evidence` defaults to `true`. After a
+successful bill update, the audit attaches the ECB rate CSV and adds a Xero
+history note. The `review`, `fix-bill` and `fix-next-bill` commands accept
+`--with-fx-evidence` and `--no-fx-evidence` to override that setting.
+
+`fx.force_no_tax` defaults to `false`. Enable it to also set the bill-wide
+line amount type to `NoTax` when the FX strategy converts a foreign amount or
+corrects tax on an already converted bill. Review your organisation's tax
+settings before applying FX corrections.
+
 ## License
 
-MIT — see [LICENSE](LICENSE) for details. This software is provided without
-warranty. Use at your own risk.
+MIT. This software is provided without warranty. Use at your own risk.

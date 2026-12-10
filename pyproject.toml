@@ -1,7 +1,7 @@
 [project]
 name = "xero-expense-audit"
 version = "0.1.0"
-description = "Xero expense validation — deterministic rules + Claude Haiku"
+description = "Xero expense validation with deterministic rules and optional AI assistance"
 requires-python = ">=3.12"
 dependencies = [
   "xero-python>=6.0.0",

@@ -2,22 +2,16 @@
 """
 xero-expense-audit — validate Xero bills, flag issues, and queue corrections.
 
-DISCLAIMER: This tool is provided "as is", without warranty of any kind. Use at
-your own risk. The author(s) accept no liability for any damages, data loss, or
-incorrect financial transactions resulting from the use of this software. Always
-verify changes in Xero before approving. Not a substitute for professional
-accounting advice.
-
 Usage:
-  python audit.py run                            # fetch + validate + queue flagged items.
-  python audit.py review                         # interactively review queued items.
-  python audit.py status                         # show queue summary.
-  python audit.py clear                          # remove approved items from queue.
-  python audit.py fix-bill [INVOICE_ID]          # fix a single bill interactively.
-  python audit.py fix-next-bill                  # loop through fixable bills.
-  python audit.py mark-as-director-loan-payment  # mark authorised bills as paid via director loan.
-  python audit.py director-loan-balance          # show director loan balance summary.
-  python audit.py setup-auth                     # one-time OAuth 2.0 browser login.
+  uv run audit.py run                            # fetch + validate + queue flagged items
+  uv run audit.py review                         # interactively review queued items
+  uv run audit.py status                         # show queue summary
+  uv run audit.py clear                          # remove approved items from queue
+  uv run audit.py fix-bill [INVOICE_ID]          # fix a single bill interactively
+  uv run audit.py fix-next-bill                  # loop through fixable bills
+  uv run audit.py mark-as-director-loan-payment  # mark authorised bills as paid via director loan
+  uv run audit.py director-loan-balance          # show director loan balance summary
+  uv run audit.py setup-auth                     # one-time OAuth 2.0 browser login
 """
 
 import json
@@ -48,7 +42,7 @@ def cli():
 
 
 # Register commands from sub-modules.
-from src.commands import run, review, queue_mgmt, fix_bill, director_loan, setup  # noqa: E402.
+from src.commands import run, review, queue_mgmt, fix_bill, director_loan, setup  # noqa: E402
 
 run.register(cli, load_audit_config)
 review.register(cli, load_audit_config)

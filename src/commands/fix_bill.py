@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 from datetime import datetime, timedelta, UTC
@@ -119,8 +118,13 @@ def register(cli: click.Group, load_audit_config) -> None:
     )
     @click.option("--dry-run", is_flag=True, help="Show what would be fixed without writing to Xero.")
     @click.option("--verbose", "-v", is_flag=True, help="Show strategy debug output.")
+    @click.option(
+        "--with-fx-evidence/--no-fx-evidence",
+        default=None,
+        help="Override the configured ECB attachment and FX history note setting.",
+    )
     @click.pass_context
-    def fix_next_bill(ctx: click.Context, days: int, dry_run: bool, verbose: bool):
+    def fix_next_bill(ctx: click.Context, days: int, dry_run: bool, verbose: bool, with_fx_evidence: bool | None):
         """Pick the oldest DRAFT bill and run fix-bill on it. Loops until you say stop."""
         from ..xero_client import get as xero_get
         import re as _re, datetime as _dt
@@ -162,7 +166,7 @@ def register(cli: click.Group, load_audit_config) -> None:
             xero_url = f"https://go.xero.com/AccountsPayable/Edit.aspx?InvoiceID={invoice_id}"
             console.print(f"\n  Next bill: [cyan]{supplier}[/cyan]  {date_str}  [dim]{invoice_id[:8]}…[/dim]")
             console.print(f"  [dim]{xero_url}[/dim]")
-            ctx.invoke(fix_bill, invoice_id=invoice_id, days=days, dry_run=dry_run, verbose=verbose)
+            ctx.invoke(fix_bill, invoice_id=invoice_id, days=days, dry_run=dry_run, verbose=verbose, with_fx_evidence=with_fx_evidence)
             processed.add(invoice_id)
 
             cont = click.prompt("\n  Continue to next bill? [y/n]", default="y").strip().lower()
@@ -180,7 +184,12 @@ def register(cli: click.Group, load_audit_config) -> None:
     )
     @click.option("--dry-run", is_flag=True, help="Show what would be fixed without writing to Xero.")
     @click.option("--verbose", "-v", is_flag=True, help="Show strategy debug output.")
-    def fix_bill(invoice_id: str | None, days: int, dry_run: bool, verbose: bool):
+    @click.option(
+        "--with-fx-evidence/--no-fx-evidence",
+        default=None,
+        help="Override the configured ECB attachment and FX history note setting.",
+    )
+    def fix_bill(invoice_id: str | None, days: int, dry_run: bool, verbose: bool, with_fx_evidence: bool | None):
         """Fetch a bill, validate it, and apply all available auto-corrections.
 
         INVOICE_ID: Xero InvoiceID (from the URL: ?InvoiceID=...).
@@ -193,8 +202,11 @@ def register(cli: click.Group, load_audit_config) -> None:
         from ..reference_data_loader import load_reference_data
         from ..validators.bills import validate_bills
         from ..fix_bills import apply_fixes, push_fix
+        from ..currency import BASE_CURRENCY
 
         config = load_audit_config()
+        if with_fx_evidence is None:
+            with_fx_evidence = config.get("fx", {}).get("include_evidence", True)
 
         if not invoice_id:
             invoice_id = _pick_bill_interactively(days=days)
@@ -211,10 +223,10 @@ def register(cli: click.Group, load_audit_config) -> None:
 
         supplier = bill.get("Contact", {}).get("Name", "—")
         total = bill.get("Total", "")
-        currency = bill.get("CurrencyCode", "GBP")
+        currency = bill.get("CurrencyCode", BASE_CURRENCY)
         status = bill.get("Status", "")
         amount_label = f"{currency} {total}"
-        if bill.get("HasAttachments") and currency == "GBP":
+        if bill.get("HasAttachments") and currency == BASE_CURRENCY:
             amount_label += " [dim](as entered — may be corrected after FX check)[/dim]"
         console.print(f"  Supplier: [cyan]{supplier}[/cyan]  Amount: {amount_label}  Status: {status}")
 
@@ -236,167 +248,22 @@ def register(cli: click.Group, load_audit_config) -> None:
         console.print("\n  Computing auto-corrections...")
         patch = apply_fixes(bill, result.issues, ref, config)
 
-        # FOREIGN_CURRENCY_AMOUNT with _fx_verified means the strategy confirmed GBP.
+        # The FX strategy has verified the amount in the base currency.
         if patch.get("_fx_verified"):
             result.issues = [i for i in result.issues if i.code != "FOREIGN_CURRENCY_AMOUNT"]
             patch.pop("_fx_verified")
             real_patch = {k: v for k, v in patch.items() if not k.startswith("_")}
             if not result.issues and not real_patch:
-                console.print("[green]✅ Bill looks clean — attachment confirmed GBP, no issues.[/green]")
+                console.print(f"[green]✅ Bill amount verified in {BASE_CURRENCY}. No other issues found.[/green]")
                 _offer_submit(invoice_id, bill, dry_run)
                 return
             if real_patch:
-                console.print("  [dim](FX: attachment confirmed GBP — correcting tax type)[/dim]")
+                console.print(f"  [dim](FX: {BASE_CURRENCY} amount verified. Correcting tax type.)[/dim]")
             elif not result.issues:
-                console.print("  [dim](FX: attachment confirmed GBP — no conversion needed)[/dim]")
+                console.print(f"  [dim](FX: {BASE_CURRENCY} amount verified.)[/dim]")
 
-        # Interactive fallback for MISSING_ACCOUNT_CODE when supplier has no default.
-        missing_account_issues = [i for i in result.issues if i.code == "MISSING_ACCOUNT_CODE"]
-        supplier_still_missing = any(i.code == "MISSING_SUPPLIER" for i in result.issues) and "_inferred_supplier_name" in patch
-        if missing_account_issues and not supplier_still_missing:
-            patch_lines = patch.get("LineItems", [{}] * len(bill.get("LineItems", [])))
-            needs_account = any(
-                not pl.get("AccountCode") and not bill.get("LineItems", [{}])[i].get("AccountCode")
-                for i, pl in enumerate(patch_lines)
-            )
-            if needs_account:
-                accounts_sorted = sorted(
-                    [a for a in ref.accounts.values() if a.get("Type") in ("EXPENSE", "OVERHEADS", "DIRECTCOSTS")],
-                    key=lambda a: a.get("Code", ""),
-                )
-                PAGE = 15
-                page_start = 0
-                chosen_code = None
-                console.print(f"\n  [yellow]No default account code for {supplier}.[/yellow]")
-                console.print("  [dim]Enter # or code to pick · Enter to see more · s to skip[/dim]")
-                while chosen_code is None:
-                    page = accounts_sorted[page_start:page_start + PAGE]
-                    for i, acct in enumerate(page, page_start + 1):
-                        console.print(f"    [{i}] {acct['Code']} — {acct['Name']}")
-                    has_more = page_start + PAGE < len(accounts_sorted)
-                    prompt_hint = "more/code/#/s" if has_more else "code/#/s"
-                    choice = click.prompt(f"  [{prompt_hint}]", default="", show_default=False).strip()
-                    if choice == "" and has_more:
-                        page_start += PAGE
-                        continue
-                    if choice.lower() == "s" or (choice == "" and not has_more):
-                        break
-                    if choice.isdigit() and 1 <= int(choice) <= len(accounts_sorted):
-                        chosen_code = accounts_sorted[int(choice) - 1]["Code"]
-                    elif choice in ref.accounts:
-                        chosen_code = choice
-                    else:
-                        console.print(f"  [yellow]'{choice}' not recognised — try again.[/yellow]")
-                if chosen_code:
-                    lines = list(patch.get("LineItems", [{}] * len(bill.get("LineItems", []))))
-                    while len(lines) < len(bill.get("LineItems", [])):
-                        lines.append({})
-                    for i, orig_line in enumerate(bill.get("LineItems", [])):
-                        if not lines[i].get("AccountCode") and not orig_line.get("AccountCode"):
-                            lines[i] = {**lines[i], "AccountCode": chosen_code}
-                    patch["LineItems"] = lines
-
-                    contact_id = bill.get("Contact", {}).get("ContactID")
-                    if contact_id and not dry_run:
-                        save_default = click.prompt(
-                            f"  Save {chosen_code} as default account for {supplier}? [y/n]",
-                            default="y",
-                        ).strip().lower()
-                        if save_default in ("y", "yes", ""):
-                            from ..xero_client import post
-                            try:
-                                post("Contacts", {"Contacts": [{"ContactID": contact_id, "PurchasesDefaultAccountCode": chosen_code}]})
-                                console.print(f"  [green]✓ {supplier} default account → {chosen_code}[/green]")
-                            except Exception as exc:
-                                console.print(f"  [yellow]Could not update contact: {exc}[/yellow]")
-
-        # Handle MISSING_SUPPLIER interactively if AI only got a name but no contact match.
-        if "_inferred_supplier_name" in patch:
-            raw_name = patch.pop("_inferred_supplier_name")
-            inferred_name = raw_name.strip()
-            console.print(f"\n  [yellow]Supplier not found.[/yellow] AI inferred name from receipt: [cyan]{inferred_name}[/cyan]")
-            console.print("  Existing suppliers:")
-            suppliers = list(ref.suppliers.values())[:20]
-            for i, s in enumerate(suppliers, 1):
-                console.print(f"    [{i}] {s['Name']}")
-            create_idx = len(suppliers) + 1
-            console.print(f"    [{create_idx}] Create new contact: \"{inferred_name}\"")
-            choice = click.prompt("  Select supplier", default=str(create_idx))
-            if choice.isdigit() and 1 <= int(choice) <= len(suppliers):
-                contact = suppliers[int(choice) - 1]
-                patch["Contact"] = {"ContactID": contact["ContactID"], "Name": contact["Name"]}
-                console.print(f"  Selected: [green]{contact['Name']}[/green]")
-            elif choice == str(create_idx) or choice == "n":
-                nc_defaults = config.get("new_contact_defaults", {})
-                default_account_name = nc_defaults.get("purchases_account_name", "")
-                default_tax_type = nc_defaults.get("purchases_tax_type", "")
-
-                default_account_code = ""
-                if default_account_name:
-                    for code, acct in ref.accounts.items():
-                        if acct.get("Name", "").lower() == default_account_name.lower():
-                            default_account_code = code
-                            break
-
-                resolved_tax_type = ""
-                if default_tax_type:
-                    for name in ref.tax_rates:
-                        if name.lower() == default_tax_type.lower():
-                            resolved_tax_type = ref.tax_rates[name].get("TaxType", "")
-                            break
-
-                confirmed_name = click.prompt("  Contact name", default=inferred_name)
-                account_number = click.prompt("  Account number (optional)", default="", show_default=False)
-                new_contact_payload: dict = {"Name": confirmed_name}
-                if account_number.strip():
-                    new_contact_payload["AccountNumber"] = account_number.strip()
-                if default_account_code:
-                    new_contact_payload["PurchasesDefaultAccountCode"] = default_account_code
-                if resolved_tax_type:
-                    new_contact_payload["PurchasesDefaultTaxType"] = resolved_tax_type
-                parts = [f"[green]{confirmed_name}[/green]"]
-                if default_account_code:
-                    parts.append(f"account={default_account_code} ({default_account_name})")
-                if resolved_tax_type:
-                    parts.append(f"tax={resolved_tax_type}")
-                if dry_run:
-                    console.print(f"  [dim]Dry run — would create contact: {' · '.join(parts)}[/dim]")
-                    patch["Contact"] = {"ContactID": "DRY-RUN", "Name": confirmed_name}
-                    if default_account_code or resolved_tax_type:
-                        patched_lines = list(patch.get("LineItems", []))
-                        orig_lines = bill.get("LineItems", [])
-                        while len(patched_lines) < len(orig_lines):
-                            patched_lines.append({})
-                        for i, orig in enumerate(orig_lines):
-                            merged = dict(patched_lines[i])
-                            if default_account_code and not merged.get("AccountCode") and not orig.get("AccountCode"):
-                                merged["AccountCode"] = default_account_code
-                            if resolved_tax_type and not merged.get("TaxType") and not orig.get("TaxType"):
-                                merged["TaxType"] = resolved_tax_type
-                            patched_lines[i] = merged
-                        patch["LineItems"] = patched_lines
-                else:
-                    from ..xero_client import post
-                    new_contact = post("Contacts", {"Contacts": [new_contact_payload]})
-                    created = new_contact.get("Contacts", [{}])[0]
-                    patch["Contact"] = {"ContactID": created["ContactID"], "Name": created["Name"]}
-                    console.print(f"  Created new contact: {' · '.join(parts)}")
-
-                    if default_account_code or resolved_tax_type:
-                        patched_lines = list(patch.get("LineItems", []))
-                        orig_lines = bill.get("LineItems", [])
-                        while len(patched_lines) < len(orig_lines):
-                            patched_lines.append({})
-                        for i, orig in enumerate(orig_lines):
-                            merged = dict(patched_lines[i])
-                            if default_account_code and not merged.get("AccountCode") and not orig.get("AccountCode"):
-                                merged["AccountCode"] = default_account_code
-                            if resolved_tax_type and not merged.get("TaxType") and not orig.get("TaxType"):
-                                merged["TaxType"] = resolved_tax_type
-                            patched_lines[i] = merged
-                        patch["LineItems"] = patched_lines
-            else:
-                console.print("  Skipping supplier assignment.")
+        from ..interactive_resolve import resolve_patch_gaps
+        patch = resolve_patch_gaps(bill, patch, ref, config, supplier, dry_run, console)
 
         if not patch:
             console.print("[yellow]  No auto-corrections available for these issues.[/yellow]")
@@ -430,9 +297,9 @@ def register(cli: click.Group, load_audit_config) -> None:
             console.print("\n  Corrections to apply:")
             if "_fx_note" in p:
                 console.print(f"    [cyan]FX:[/cyan] {p['_fx_note']}")
-            if "_post_write_note" in p:
+            if with_fx_evidence and "_post_write_note" in p:
                 console.print(f"    [cyan]Xero history note:[/cyan] {p['_post_write_note']}")
-            if "_post_write_csv" in p:
+            if with_fx_evidence and "_post_write_csv" in p:
                 csv_filename = p["_post_write_csv"][0]
                 console.print(f"    [cyan]ECB evidence attachment:[/cyan] {csv_filename}")
             for field, value in p.items():
@@ -448,52 +315,7 @@ def register(cli: click.Group, load_audit_config) -> None:
                     orig = bill.get(field, "")
                     console.print(f"    [green]{field}:[/green] {_fmt(orig)} → {_fmt(value)}")
 
-        def _merge_patch(base: dict, delta: dict) -> dict:
-            """Deep-merge delta into base. LineItems merged by index."""
-            result = dict(base)
-            for key, val in delta.items():
-                if key == "LineItems" and "LineItems" in result:
-                    base_lines = list(result["LineItems"])
-                    delta_lines = val if isinstance(val, list) else []
-                    merged = []
-                    for i in range(max(len(base_lines), len(delta_lines))):
-                        if i < len(base_lines) and i < len(delta_lines):
-                            merged.append({**base_lines[i], **delta_lines[i]})
-                        elif i < len(base_lines):
-                            merged.append(base_lines[i])
-                        else:
-                            merged.append(delta_lines[i])
-                    result["LineItems"] = merged
-                else:
-                    result[key] = val
-            return result
-
-        def _apply_instruction(instruction: str, p: dict) -> dict:
-            """Use AI to interpret a natural-language edit instruction and return updated patch."""
-            import anthropic as _anthropic
-            client = _anthropic.Anthropic(api_key=os.environ.get("ANTHROPIC_API_KEY"))
-            current_patch_str = json.dumps(p, indent=2, default=str)
-            bill_summary = json.dumps({
-                "Contact": bill.get("Contact", {}).get("Name"),
-                "LineItems": [{"Description": l.get("Description"), "AccountCode": l.get("AccountCode"), "TaxType": l.get("TaxType")} for l in bill.get("LineItems", [])],
-                "DueDate": bill.get("DueDate"),
-                "Reference": bill.get("Reference"),
-            }, indent=2, default=str)
-            msg = client.messages.create(
-                model=_text_model(),
-                max_tokens=512,
-                system="""You are a Xero bill patch editor. Given a current patch dict and a user instruction, return ONLY the fields that need to change as a valid JSON dict (a delta patch).
-Xero field names: Contact (dict with ContactID+Name), LineItems (list of dicts with Description, AccountCode, TaxType, Quantity, UnitAmount), DueDate, Reference.
-For line item fields use {"LineItems": [{"Description": "..."}]} — index 0 is the first line item.
-Return ONLY the changed fields as valid JSON. Do NOT repeat unchanged fields. No explanation.""",
-                messages=[{"role": "user", "content": f"Current patch:\n{current_patch_str}\n\nBill context:\n{bill_summary}\n\nInstruction: {instruction}"}],
-            )
-            from ..fix_bills import _extract_json
-            raw = _extract_json(msg.content[0].text)
-            delta = json.loads(raw)
-            return _merge_patch(p, delta)
-
-        from ..fix_bills import get_text_model as _text_model
+        from ..patch_editor import apply_instruction as _apply_instruction
 
         _show_patch(patch)
 
@@ -502,7 +324,7 @@ Return ONLY the changed fields as valid JSON. Do NOT repeat unchanged fields. No
             user_input = click.prompt("  >", default="y", prompt_suffix=" ").strip()
 
             if user_input.lower() in ("y", "yes", ""):
-                ok = push_fix(invoice_id, patch, bill)
+                ok = push_fix(invoice_id, patch, bill, with_fx_evidence=with_fx_evidence)
                 if ok:
                     console.print(f"[green]✅ Bill {invoice_id[:8]} updated in Xero.[/green]")
                     console.print(f"  → https://go.xero.com/AccountsPayable/Edit.aspx?InvoiceID={invoice_id}")
@@ -518,7 +340,7 @@ Return ONLY the changed fields as valid JSON. Do NOT repeat unchanged fields. No
             else:
                 console.print("  [dim]Applying change...[/dim]")
                 try:
-                    patch = _apply_instruction(user_input, patch)
+                    patch = _apply_instruction(bill, patch, user_input)
                     _show_patch(patch)
                     console.print("\n  Anything else, or [green]y[/green] to apply / [red]n[/red] to abort:")
                 except Exception as e:

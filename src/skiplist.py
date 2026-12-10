@@ -1,6 +1,6 @@
 """
 Audit state — persistent state for the expense audit tool.
-Stored in (git-ignored) audit-state.json.
+Stored in audit-state.json.
 
 Current sections:
   exceptions  — records manually excluded from specific checks.

@@ -33,7 +33,7 @@ def validate_bills(
         bill_id = bill.get("InvoiceID", "")
         bill_ref = bill.get("InvoiceNumber") or bill.get("Reference") or bill_id[:8]
 
-        # 1. Missing attachment (receipts from email should have one).
+        # Missing attachment — receipts from email should have one.
         if not bill.get("HasAttachments", False) and not is_skipped(bill_id, "MISSING_ATTACHMENT"):
             issues.append(Issue(
                 code="MISSING_ATTACHMENT",
@@ -42,7 +42,7 @@ def validate_bills(
                 field="HasAttachments",
             ))
 
-        # 2. No contact/supplier.
+        # No contact/supplier assigned.
         _PLACEHOLDER_NAMES = {"no contact", "unknown", ""}
         contact = bill.get("Contact", {})
         contact_name = (contact.get("Name") or "").strip().lower()
@@ -54,7 +54,7 @@ def validate_bills(
                 field="Contact",
             ))
 
-        # 3. Line item validation.
+        # Line item validation.
         for line in bill.get("LineItems", []):
             code = line.get("AccountCode", "")
 
@@ -98,7 +98,7 @@ def validate_bills(
                     field="TaxType",
                 ))
 
-        # 4. Tracking categories.
+        # Tracking categories.
         required_cats = {c.lower() for c in rules.get("required_tracking_categories", [])}
         if required_cats:
             assigned_cats = set()
@@ -114,8 +114,8 @@ def validate_bills(
                     field="Tracking",
                 ))
 
-        # 5. Zero or missing amount — flag bills where total is 0 OR any line item.
-        # has a null/missing UnitAmount (distinct from an intentional £0 line).
+        # Flag bills where total is 0 or any line item has a null/missing
+        # UnitAmount (distinct from an intentional 0 line).
         try:
             total = float(bill.get("Total") or 0)
         except (TypeError, ValueError):
@@ -136,7 +136,7 @@ def validate_bills(
                 field="LineItems",
             ))
 
-        # 6. Foreign currency — flag if there's an attachment (strategy checks actual currency).
+        # Foreign currency — flag if there's an attachment (strategy checks actual currency).
         if bill.get("HasAttachments", False):
             issues.append(Issue(
                 code="FOREIGN_CURRENCY_AMOUNT",
@@ -145,7 +145,7 @@ def validate_bills(
                 field="LineItems",
             ))
 
-        # 6. Draft bill with no due date (common with email-parsed receipts).
+        # Draft bill with no due date (common with email-parsed receipts).
         if bill.get("Status") == "DRAFT" and not bill.get("DueDate"):
             issues.append(Issue(
                 code="MISSING_DUE_DATE",

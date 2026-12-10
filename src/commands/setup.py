@@ -111,4 +111,4 @@ def register(cli: click.Group, load_audit_config) -> None:
         console.print(f"\n[green]✅ Auth complete![/green]")
         console.print(f"  Tenant ID:     [cyan]{tenant_id}[/cyan]")
         console.print(f"  Refresh token: saved to .env")
-        console.print(f"\nRun [bold]python audit.py run[/bold] when ready.")
+        console.print(f"\nRun [bold]uv run audit.py run[/bold] when ready.")

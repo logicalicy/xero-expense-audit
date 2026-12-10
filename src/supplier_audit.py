@@ -23,7 +23,7 @@ def run_supplier_audit(
     if not sa_config.get("enabled"):
         return []
 
-    # Build supplier -> bills index (most recent first).
+    # Build supplier to bills index (most recent first).
     bills_by_supplier: dict[str, list[dict]] = {}
     for b in bills:
         cid = b.get("Contact", {}).get("ContactID")

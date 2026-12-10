@@ -12,7 +12,6 @@ module exists for orgs on plans that don't include multicurrency.
 
 from __future__ import annotations
 
-import base64
 import csv
 import io
 import json
@@ -29,9 +28,7 @@ BASE_CURRENCY = os.environ.get("BASE_CURRENCY", "GBP")
 ECB_API = "https://data-api.ecb.europa.eu/service/data/EXR"
 
 
-# ---------------------------------------------------------------------------.
 # ECB rate fetch — returns rate + raw CSV bytes as evidence.
-# ---------------------------------------------------------------------------.
 
 def _parse_xero_date(xero_date: str | None) -> str | None:
     """
@@ -60,7 +57,7 @@ def _fetch_ecb_series(currency: str, date: str | None = None) -> tuple[float, by
 
     target = datetime.strptime(date, "%Y-%m-%d").date() if date else datetime.now(timezone.utc).date()
 
-    for days_back in range(8):  # try target date, then up to 7 days back.
+    for days_back in range(8):  # try target date, then up to 7 days back
         candidate = target - timedelta(days=days_back)
         candidate_str = candidate.isoformat()
         url = (
@@ -143,24 +140,19 @@ def _latest_date_from_csv(csv_bytes: bytes) -> str:
     return rows[-1]["TIME_PERIOD"] if rows else datetime.now(timezone.utc).date().isoformat()
 
 
-# ---------------------------------------------------------------------------.
 # Currency extraction from attachment.
-# ---------------------------------------------------------------------------.
 
 def extract_currency_and_amount(
     content_bytes: bytes,
     content_type: str,
     filename: str,
-    text_model: str,
-    vision_model: str,
 ) -> dict[str, Any] | None:
     """
     Extract currency code and total amount from a bill attachment (image or PDF).
     Returns {"currency": "USD", "amount": 99.99} or None on failure.
     """
-    import anthropic
+    from .ai_handler import complete_prompt
 
-    client = anthropic.Anthropic(api_key=os.environ.get("ANTHROPIC_API_KEY"))
     system = (
         'Extract the total amount and currency from this invoice/receipt. '
         'Return ONLY JSON: {"currency": "USD", "amount": 99.99}. '
@@ -170,19 +162,11 @@ def extract_currency_and_amount(
     )
 
     if content_type.startswith("image/"):
-        b64 = base64.standard_b64encode(content_bytes).decode("ascii")
-        media_type = content_type.split(";")[0].strip()
-        msg = client.messages.create(
-            model=vision_model,
+        response_text = complete_prompt(
+            instructions=system,
+            prompt="What is the total amount and currency on this invoice?",
             max_tokens=64,
-            system=system,
-            messages=[{
-                "role": "user",
-                "content": [
-                    {"type": "image", "source": {"type": "base64", "media_type": media_type, "data": b64}},
-                    {"type": "text", "text": "What is the total amount and currency on this invoice?"},
-                ],
-            }],
+            image=(content_bytes, content_type),
         )
     elif content_type == "application/pdf" or filename.lower().endswith(".pdf"):
         try:
@@ -194,18 +178,17 @@ def extract_currency_and_amount(
             return None
         if not text.strip():
             return None
-        msg = client.messages.create(
-            model=text_model,
+        response_text = complete_prompt(
+            instructions=system,
+            prompt=f"Invoice text:\n{text[:3000]}",
             max_tokens=64,
-            system=system,
-            messages=[{"role": "user", "content": f"Invoice text:\n{text[:3000]}"}],
         )
     else:
         logger.info("Unsupported attachment type: %s (%s)", filename, content_type)
         return None
 
     from .fix_bills import _extract_json
-    raw = _extract_json(msg.content[0].text)
+    raw = _extract_json(response_text)
     if not raw or raw.lower() == "null":
         return None
     try:

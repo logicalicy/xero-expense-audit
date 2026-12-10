@@ -1,15 +1,17 @@
-# AI model configuration.
-# Adjust models here.
+# AI model configuration for xero-expense-audit
+# Adjust models here without touching code.
 
-# Text model for expense triage, field suggestions, etc.
+# Anthropic text model for expense triage and field suggestions
 text_model: claude-haiku-4-5
 
-# Vision model for receipt / attachment image analysis.
+# Anthropic vision model for receipt and attachment images
 vision_model: claude-haiku-4-5
 
-# Max tokens for AI responses (keep low).
+# OpenAI model for text and receipt images
+openai_model: gpt-5.4-mini
+
+# Max tokens for AI responses (keep low — structured JSON only)
 max_tokens: 512
 
-# Minimum confidence threshold for auto-correct suggestions.
-# (suppress below this threshold).
+# Minimum confidence threshold for auto-correct suggestions — below this they are suppressed
 min_auto_correct_confidence: 0.7

@@ -1,6 +1,6 @@
 """
 Xero OAuth 2.0 — Authorization Code flow with refresh token rotation.
-One-time browser login via `python audit.py setup-auth`, then fully headless.
+One-time browser login via `uv run audit.py setup-auth`, then fully headless.
 Refresh tokens last 60 days; rotate on every use, so stays alive indefinitely
 as long as the audit runs at least once every 60 days.
 """
@@ -32,7 +32,7 @@ def get_access_token() -> str:
     refresh_token = os.environ.get("XERO_REFRESH_TOKEN")
     if not refresh_token:
         raise RuntimeError(
-            "No XERO_REFRESH_TOKEN found in .env. Run: python audit.py setup-auth"
+            "No XERO_REFRESH_TOKEN found in .env. Run: uv run audit.py setup-auth"
         )
 
     resp = httpx.post(
